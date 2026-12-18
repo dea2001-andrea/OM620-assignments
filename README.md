@@ -1,8 +1,8 @@
 # Safety Stock Calculation
 
-**Aim:** Calculate how much safety stock each finished-good, make-to-stock product (SKU) should have, using a raw dataset of 760,460 transactions.
+**Aim:** Calculate how much safety stock each product (SKU) should have, first from a raw CSV file of 760,460 transactions (Part 1), and then from a SQL database with a formula that also includes the variability of lead time (Part 2).
 
-This project was completed for **OM 620: Tools and Technologies for Business Analytics**, part of my MS in Business Analytics at California State University San Marcos. The analysis was done in Python using a Jupyter Notebook with `pandas`, `numpy` and `scipy`.
+This project was completed for **OM 620: Tools and Technologies for Business Analytics**, part of my MS in Business Analytics at California State University San Marcos. The analysis was done in Python using a Jupyter Notebook with `pandas`, `numpy`, `scipy` and `sqlite3`, and SQL queries in SQLite.
 
 ## The business problem
 
@@ -18,6 +18,9 @@ where z is the z-score of the chosen service level, σ is the standard deviation
 
 ## Approach
 
+**Part 1** uses a CSV file and the formula above:
+
+
 | Step | Task | Why it is needed |
 |---|---|---|
 | 1 | Load and inspect the data | Understand the structure and make column names consistent |
@@ -30,6 +33,12 @@ where z is the z-score of the chosen service level, σ is the standard deviation
 | 8 | Calculate safety stock | Combines z, σ and L for each SKU |
 | 9 | Analyze the results | Largest, smallest and average safety stock |
 | 10 | Check the normal assumption | Compares the formula with a non-parametric method |
+| **Part 2** | | |
+| 11 | Explore the database and write the SQL queries | The data is stored in five SQLite tables |
+| 12 | Run the SQL queries from Python | Brings the query results into pandas |
+| 13 | Clean the transaction data | The join repeats orders, so each order must be counted once |
+| 14 | Calculate daily demand and lead time statistics | Gives D, σD, L and σL for each SKU |
+| 15 | Calculate safety stock with lead time variability | Uses a formula that includes both sources of uncertainty |
 
 ## Key terms
 
@@ -49,8 +58,14 @@ where z is the z-score of the chosen service level, σ is the standard deviation
 ```
 OM620-assignments/
 ├── data/
-│   ├── transaction_data.csv          # raw transaction data (760,460 rows, 9 columns)
-│   └── meta_data.csv                 # description of each column
+│   ├── transaction_data.csv          # Part 1: raw transaction data (760,460 rows, 9 columns)
+│   ├── meta_data.csv                 # Part 1: description of each column
+│   ├── inventory_management.db       # Part 2: SQLite database (5 tables)
+│   └── safety_stock.csv              # Part 2: saved safety stock results
+├── queries/                          # Part 2: SQL queries
+│   ├── explore_db.sql                # exploration of the database tables
+│   ├── transaction_sku_data.sql      # transactions joined to the SKU table
+│   └── sku_leadtime.sql              # lead time in days for each production order
 ├── images/                           # screenshots of notebook outputs used in this README
 ├── notebooks/
 │   └── safety_stock_calculation.ipynb
@@ -68,7 +83,7 @@ OM620-assignments/
    ```
    pip install pandas numpy scipy jupyter
    ```
-3. Open `notebooks/safety_stock_calculation.ipynb` in Jupyter or VS Code and run the cells from top to bottom. The notebook reads the data with the path `../data/transaction_data.csv`.
+3. Open `notebooks/safety_stock_calculation.ipynb` in Jupyter or VS Code and run the cells from top to bottom. The notebook reads the data from `../data/` and the SQL queries from `../queries/`, so keep the folder structure as it is. `sqlite3` comes with Python, so it does not need to be installed.
 
 ## Dataset
 
@@ -87,6 +102,8 @@ Each row of `transaction_data.csv` is one transaction (one order of one product)
 | `order_quantity` | Order quantity, rounded up |
 
 ---
+
+# Part 1 – Safety stock from a CSV file
 
 ## Step 1 – Load and inspect the data
 
@@ -222,6 +239,65 @@ On average, the two methods give almost the same safety stock (about 102 units),
 
 ---
 
+# Part 2 – Safety stock from a SQL database, with lead time variability
+
+Part 1 treated the lead time of each SKU as fixed and used data from a CSV file. Part 2 repeats the calculation under more realistic conditions: the data is stored in a **SQLite database**, so it is pulled with **SQL queries** run from Python, and safety stock is calculated with a formula that includes the **variability of both demand and lead time**:
+
+**SS = z × √(L × σD² + D × σL²)**
+
+where z is the service-level coefficient, L the average lead time (days), σL the standard deviation of lead time, D the average daily demand and σD the standard deviation of daily demand. Because lead time is in days, demand is also measured per day.
+
+## Step 11 – Explore the database and write the queries
+
+**Objective:** Understand the five tables in the database and write two queries that return the data needed for the calculation.
+
+General `SELECT` queries were run on each table first (`queries/explore_db.sql`). The database has a SKU table (1,249 rows), a lead time table (100,118 rows) and one transaction table for each year from 2022 to 2024 (500,589 orders in total). Three findings shaped the rest of the analysis:
+
+- Every column is stored as text and missing values are stored as `"NA"`, so the queries need `CAST` before any calculation.
+- The SKU table has only **508 unique SKUs in 1,249 rows**, because some SKUs are listed up to 9 times with different types and prices. Joining on `sku_number` therefore repeats transactions.
+- Lead times range from 0 to 57 days, with an average of about 26 days and a standard deviation of about 8, so lead time variability matters.
+
+Two queries were saved in the `queries` folder:
+
+- **`transaction_sku_data.sql`** joins each year's transactions to the SKU table with a `LEFT JOIN` and stacks the three years with `UNION ALL` (not `UNION`, which would remove duplicate rows), adding each SKU's inventory type, stocking type and unit price.
+- **`sku_leadtime.sql`** calculates the lead time of every production order by subtracting the two dates with SQLite's `julianday()` function, because dates stored as text cannot be subtracted directly. Rows with a `"NA"` SKU are removed with `WHERE`.
+
+## Step 12 – Run the SQL queries from Python
+
+**Objective:** Turn the two queries into the pandas DataFrames `transaction_data` and `lead_time`.
+
+The notebook connects to the database with `sqlite3.connect()`, reads each saved `.sql` file, and runs it with `pd.read_sql_query()`, which returns the result as a DataFrame. Counting the rows confirms the duplicate problem found in Step 11:
+
+![Rows after the join compared with unique orders](images/step12_duplicate_rows.png)
+
+The joined table has 1,930,537 rows, but there are only 500,589 real orders.
+
+## Step 13 – Clean the transaction data
+
+**Objective:** Make sure every order is counted exactly once and can be tied to a product.
+
+Orders with a `"NA"` SKU were removed, and only one row was kept per `order_id`. Without this step, SKUs listed several times in the SKU table would look like they have 2–9 times more demand than they really do. **499,898 orders** remain, which is exactly the 500,589 original orders minus the 691 without a SKU.
+
+## Step 14 – Calculate daily demand and lead time statistics
+
+**Objective:** Calculate D, σD, L and σL for every SKU.
+
+Orders were summed by SKU and day. A SKU is not ordered every day, and the days without orders count as **zero demand**, otherwise the average would be too high. The average and standard deviation of daily demand were therefore calculated over all 1,095 days in the data, using each SKU's total and squared total demand. The average and standard deviation of lead time were calculated from the `lead_time` table with `.groupby()`.
+
+## Step 15 – Calculate safety stock with lead time variability
+
+**Objective:** Combine the demand and lead time statistics and calculate safety stock at the 80%, 90% and 95% service levels.
+
+The two tables were merged on `sku_number` and the formula was applied, with z values of 0.8416 (80%), 1.2816 (90%) and 1.6449 (95%).
+
+![SKUs with the largest safety stock](images/step15_safety_stock.png)
+
+![Summary of safety stock at the three service levels](images/step15_summary.png)
+
+Safety stock was calculated for **507 SKUs**. At the 95% service level, the median is about **109 units** but the mean is about **475**, and the largest is SKU 0F77CE34 with about **2,121 units**. The SKUs with the largest safety stock have high and unpredictable daily demand. Raising the service level from 80% to 95% almost doubles the safety stock for every SKU (1.6449 / 0.8416 ≈ 1.95). The results are saved to `data/safety_stock.csv`.
+
+---
+
 ## Summary of findings
 
 - The raw data had several errors that would have changed the safety stock results: lead times with extra zeroes, negative prices and quantities, and missing values.
@@ -230,15 +306,18 @@ On average, the two methods give almost the same safety stock (about 102 units),
 - The SKUs that need the most safety stock combine **high demand variability** with **long lead times**.
 - A higher service level is expensive: going from 75% to 95% more than doubles the safety stock.
 - The normal formula and the non-parametric method give similar averages, but the normal formula gives more safety stock to the largest SKUs and less to many smaller ones.
+- **Part 2:** joining the transactions to a SKU table with repeated listings multiplied the orders (1.93 million rows for 500,589 orders). Counting each order once was essential, otherwise demand and safety stock would have been several times too high.
+- **Part 2:** with lead time variability and days without orders included, safety stock for 507 SKUs at 95% has a median of about 109 units and a maximum of about 2,121 units.
 
-**Recommendation:** Set safety stock for each SKU separately, and check the non-parametric results for the high-variability SKUs with long lead times, where the two methods differ the most.
+**Recommendation:** Set safety stock for each SKU separately, include lead time variability wherever production times change, and check the non-parametric results for the high-variability SKUs with long lead times, where the methods differ the most. The duplicate listings in the SKU table should be cleaned before its stocking types and prices are used, for example to value the safety stock in dollars.
 
 ## Skills applied
 
-- Python (`pandas`, `numpy`, `scipy`)
+- Python (`pandas`, `numpy`, `scipy`, `sqlite3`)
+- SQL (SQLite: `LEFT JOIN`, `UNION ALL`, `CAST`, `julianday()`)
 - Data inspection and cleaning (outliers, sign errors, missing values)
 - Filtering, grouping and aggregating data
-- Inventory analytics (safety stock, service levels, z-scores)
+- Inventory analytics (safety stock, service levels, z-scores, lead time variability)
 - Parametric vs. non-parametric methods
 - Jupyter Notebooks, Git and GitHub
 
